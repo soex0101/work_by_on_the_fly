@@ -288,7 +288,7 @@ def main():
             #     stderr=logfile
             # )
             process = subprocess.Popen(
-                [python_exec, script, run_id],
+                [python_exec, "-u", script, run_id],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, # Merge stderr into stdout
                 text=True                 # Return strings instead of bytes

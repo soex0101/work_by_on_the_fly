@@ -1,5 +1,7 @@
 import argparse
+import multiprocessing
 import os
+import signal
 import sys
 import time
 
@@ -18,6 +20,39 @@ from circle import CircleDetector
 from labeling import db_crud
 
 COOKIE_TTL = 900  # 15 minutes
+COOKIE_TIMEOUT = 180  # get_cookie() can hang forever inside selenium/geckodriver
+
+
+def _cookie_worker(proxy, conn):
+    # Own process group, so a timeout also kills the geckodriver/firefox it starts
+    if hasattr(os, "setsid"):
+        os.setsid()
+    conn.send(get_cookie(proxy))
+
+
+def get_cookie_with_timeout(proxy, timeout=COOKIE_TIMEOUT):
+    recv_conn, send_conn = multiprocessing.Pipe(duplex=False)
+    p = multiprocessing.Process(target=_cookie_worker, args=(proxy, send_conn))
+    p.start()
+    send_conn.close()
+    try:
+        if not recv_conn.poll(timeout):
+            raise TimeoutError(f"get_cookie did not finish within {timeout}s")
+        try:
+            return recv_conn.recv()
+        except EOFError:
+            raise Exception("get_cookie process exited without a result")
+    finally:
+        recv_conn.close()
+        # Kill the worker with its geckodriver/firefox; harmless if they already exited
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.join(10)
 EMPTY_TILE_BYTES = 71625  # responses this size or smaller are treated as empty/unauthorized
 
 BASEURL = (
@@ -62,7 +97,7 @@ class Scraper:
             return self.cookie
         proxy = self.current_proxy()
         print(f"========[COOKIE] Creating new cookie for proxy index {self.idx} - {proxy}")
-        self.cookie = get_cookie(proxy)
+        self.cookie = get_cookie_with_timeout(proxy)
         self.cookie_created_at = time.time()
         print(f"========[COOKIE] Success: {self.cookie}")
         return self.cookie
@@ -76,7 +111,7 @@ class Scraper:
                 headers = get_header_proxy('services.atlas.bayern.de', cookie, 'services.atlas.bayern.de')
                 proxy = self.current_proxy()
                 proxies = {'http': f'http://{proxy}', 'https': f'http://{proxy}'}
-                response = requests.get(uri, headers=headers, verify=False, proxies=proxies, stream=True)
+                response = requests.get(uri, headers=headers, verify=False, proxies=proxies, stream=True, timeout=(10, 60))
                 response.raise_for_status()
                 return response
             except Exception as e:
