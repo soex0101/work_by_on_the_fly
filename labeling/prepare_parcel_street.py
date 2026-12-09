@@ -817,6 +817,43 @@ def _requests_proxy_url(proxy_line):
         return f"http://{username}:{password}@{host}:{port}"
     return f"http://{host}:{port}"
 
+# Street segments returned by the WMS in this run: objectid -> (geometry, name).
+# The service returns every segment within ~3 m of the queried point (measured: hit at
+# 3 m, none at 4 m), so a point in the middle of an already returned segment gets the
+# same answer without sending a request.
+street_feature_cache = {}
+CACHE_SURE_DIST = 2.5          # cached segment this close: the service surely returns it
+CACHE_UNSURE_DIST = 4.5        # segment between the two distances may or may not be returned
+CACHE_END_MARGIN = 10.0        # near a segment end, a segment not fetched yet may join
+
+
+def get_cached_street_line(p):
+    """Answer for point p from cached segments, or None when a request is needed."""
+    near = []
+    for geom, name in street_feature_cache.values():
+        dist = geom.distance(p)
+        if dist <= CACHE_SURE_DIST:
+            near.append((geom, name))
+        elif dist <= CACHE_UNSURE_DIST:
+            return None
+    if not near:
+        return None
+
+    lines = []
+    for geom, _ in near:
+        parts = list(geom.geoms) if geom.geom_type == 'MultiLineString' else [geom]
+        for part in parts:
+            for end in (part.coords[0], part.coords[-1]):
+                if p.distance(Point(end)) < CACHE_END_MARGIN:
+                    return None
+        lines.extend(parts)
+
+    # Same name choice as get_street_line
+    street_name_list = [name for _, name in near if name is not None]
+    street_name = Counter(street_name_list).most_common(1)[0][0] if len(street_name_list) > 0 else ""
+    return MultiLineString(lines), street_name
+
+
 def get_street_line(url, proxy_line, max_retries=3, retry_delay=1):
     proxy_url = _requests_proxy_url(proxy_line)
 
@@ -847,6 +884,11 @@ def get_street_line(url, proxy_line, max_retries=3, retry_delay=1):
 
                 if "properties" in feature and "name" in feature["properties"]:
                     street_name_list.append(feature["properties"]["name"])
+
+                if geom_json["type"] in ('MultiLineString', 'LineString'):
+                    props = feature.get("properties") or {}
+                    if props.get("objectid") is not None:
+                        street_feature_cache[props["objectid"]] = (geom, props.get("name"))
 
             feature_count = len(data["features"])
             street_name = Counter(street_name_list).most_common(1)[0][0] if len(street_name_list) > 0 else ""
@@ -882,16 +924,21 @@ def get_street_center_from_wms(id, geom, mul: MultiLineString, line_threshold: f
         wms_url = f"{url_header}{minx},{miny},{maxx},{maxy}"
 
         geom_mul, street_name = None, None
-        for proxy_idx, proxy_line in enumerate(proxy_list):
-            try:
-                geom_mul, street_name = get_street_line(wms_url, proxy_line, max_retries=3, retry_delay=1)
-                print(f"Successfully got response from proxy {proxy_idx + 1}")
-                break
-            except Exception as e:
-                print(f"Proxy {proxy_idx + 1} failed: {e}")
-                if proxy_idx == len(proxy_list) - 1:
-                    print(f"All {len(proxy_list)} proxies failed for point {idx}")
-                    failed_requests.append(common.request_error(e, wms_url))
+        cached = get_cached_street_line(p)
+        if cached is not None:
+            geom_mul, street_name = cached
+            print(f"Reused cached street segments, street_name: {street_name}")
+        else:
+            for proxy_idx, proxy_line in enumerate(proxy_list):
+                try:
+                    geom_mul, street_name = get_street_line(wms_url, proxy_line, max_retries=3, retry_delay=1)
+                    print(f"Successfully got response from proxy {proxy_idx + 1}")
+                    break
+                except Exception as e:
+                    print(f"Proxy {proxy_idx + 1} failed: {e}")
+                    if proxy_idx == len(proxy_list) - 1:
+                        print(f"All {len(proxy_list)} proxies failed for point {idx}")
+                        failed_requests.append(common.request_error(e, wms_url))
 
         if geom_mul is not None and not geom_mul.is_empty:
             street_center_list.append(geom_mul)
