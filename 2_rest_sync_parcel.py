@@ -456,7 +456,7 @@ def main(run_id):
               f"failed requests={failed}")
 
         # Snapshot the master by_parcel table before it gets overwritten below.
-        snapshot_master_parcel(cfg, run_id, master_table)
+        # snapshot_master_parcel(cfg, run_id, master_table)
 
         # Final reconciliation of the master by_parcel table: drop the changed
         # (stale) parcels and add the freshly synchronized ones.
