@@ -27,23 +27,25 @@ class CircleDetector:
         kernel = np.zeros((self.kernel_size, self.kernel_size), dtype=np.uint8)
         cv2.circle(kernel, (self.kernel_size // 2, self.kernel_size // 2), self.kernel_size // 2, 1, 1)
 
-        plots = []
-        for i in range(self.image.shape[0] - self.kernel_size + 1):
-            for j in range(self.image.shape[1] - self.kernel_size + 1):
-                sub_image = self.image[i:i + self.kernel_size, j:j + self.kernel_size]
-                if np.sum(sub_image) < 14: continue
-                sim = self.similarity(sub_image, kernel)
-                if sim >= self.threshold:
-                    plots.append((j + self.kernel_size // 2, i + self.kernel_size // 2))
+        # Same test as sliding a window over every position, computed for the whole image at once:
+        # window_sum = pixels set in the window, match = pixels set on the circle outline.
+        half = self.kernel_size // 2
+        image = self.image.astype(np.float32)
+        window_sum = cv2.boxFilter(image, cv2.CV_32F, (self.kernel_size, self.kernel_size),
+                                   normalize=False, borderType=cv2.BORDER_CONSTANT)
+        match = cv2.filter2D(image, cv2.CV_32F, kernel.astype(np.float32), borderType=cv2.BORDER_CONSTANT)
+        # Sums are whole numbers; rounding removes float noise from OpenCV's filtering
+        window_sum = np.rint(window_sum)[half:-half, half:-half]
+        match = np.rint(match)[half:-half, half:-half]
+
+        sim = match.astype(np.float32) / np.float32(np.sum(kernel))
+        hit = (window_sum >= 14) & (sim >= self.threshold)
+        rows, cols = np.nonzero(hit)  # row-major order, like the original loop
+
+        plots = [(j + half, i + half) for i, j in zip(rows.tolist(), cols.tolist())]
         plots = [(x * self.resolution + self.start_point[0], self.start_point[1] - y * self.resolution) for x, y in
                  plots]
         return plots
-
-    def similarity(self, sub_image, kernel):
-        """
-        Calculate the similarity between the sub_image and the kernel.
-        """
-        return np.float32(np.sum(sub_image * kernel)) / np.float32(np.sum(kernel))
 
     # def display_circles(self, circles):
     #     """
