@@ -21,6 +21,11 @@ if len(sys.argv) < 2:
 run_id = sys.argv[1]
 cfg = load_config(run_id)
 
+# Filter inside the query sent through dblink, so the remote DB uses its spatial index
+# instead of sending its whole table and filtering here
+bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax = (float(v) for v in cfg.bbox)
+remote_envelope = f"ST_MakeEnvelope({bbox_xmin}, {bbox_ymin}, {bbox_xmax}, {bbox_ymax}, 25832)"
+
 start_time = time.time()
 print('----------------Pre-processing----------------')
 
@@ -163,7 +168,7 @@ SELECT
     src.nutzart,
     src.bez,
     src.geom
-FROM dblink(%s, 'SELECT id, gml_id, name, nutzart, bez, geom FROM public.nutzung_kreis') 
+FROM dblink(%s, 'SELECT id, gml_id, name, nutzart, bez, geom FROM public.nutzung_kreis WHERE geom && {remote_envelope}') 
     AS src(
         id integer,
         gml_id character varying,
@@ -207,7 +212,7 @@ if cfg.building_source != 'runtime':
         src.gid,
         src.geom,
         src.color
-    FROM dblink(%s, 'SELECT gid, geom, color FROM public.building') 
+    FROM dblink(%s, 'SELECT gid, geom, color FROM public.building WHERE geom && {remote_envelope}') 
         AS src(
             gid integer,
             geom geometry,
@@ -307,6 +312,7 @@ FROM dblink(
         street_center_point_geom,
         street_bbox_geom
     FROM public.remote_address
+    WHERE house_bbox_geom && {remote_envelope}
     $$
 ) AS src(
     id character varying, 
@@ -357,7 +363,7 @@ INSERT INTO public.by_bbox_building_{run_id} (id, geom)
 SELECT 
     src.ogc_fid,
     src.geom
-FROM dblink(%s, 'SELECT ogc_fid, geom FROM public.hausumringe') 
+FROM dblink(%s, 'SELECT ogc_fid, geom FROM public.hausumringe WHERE geom && {remote_envelope}') 
     AS src(
         ogc_fid integer, 
         geom geometry(MultiPolygon, 25832))
@@ -414,7 +420,7 @@ if cfg.vertex_source != 'runtime':
     SELECT 
         src.id,
         ST_SetSRID(ST_MakePoint(x, y), 25832)
-    FROM dblink(%s, 'SELECT id, x, y FROM public.vertex') 
+    FROM dblink(%s, 'SELECT id, x, y FROM public.vertex WHERE x BETWEEN {bbox_xmin} AND {bbox_xmax} AND y BETWEEN {bbox_ymin} AND {bbox_ymax}') 
         AS src(
             id character varying,
             x double precision,

@@ -283,6 +283,10 @@ def main(run_id, bbox, scale, skip_download=False, skip_table_copy=False):
         """
         db_crud.run_query(connection, query)
 
+        # Filter inside the query sent through dblink, so the remote DB uses its spatial index
+        # instead of sending its whole table and filtering here
+        remote_envelope = "ST_MakeEnvelope({}, {}, {}, {}, 25832)".format(*(float(v) for v in bbox))
+
         connection_address_string = "host={} dbname={} user={} password={}".format(
             cfg.host,
             cfg.dbname_address,
@@ -295,7 +299,7 @@ def main(run_id, bbox, scale, skip_download=False, skip_table_copy=False):
         SELECT
             src.ogc_fid,
             src.geom
-        FROM dblink(%s, 'SELECT ogc_fid, geom FROM public.hausumringe')
+        FROM dblink(%s, 'SELECT ogc_fid, geom FROM public.hausumringe WHERE geom && {remote_envelope}')
             AS src(
                 ogc_fid integer,
                 geom geometry(MultiPolygon, 25832))
