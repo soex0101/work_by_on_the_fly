@@ -11,6 +11,7 @@ import os
 import platform
 import argparse
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 RUN_ALKIS_IMPORT = True
 
@@ -63,6 +64,32 @@ def run_logged(cmd, label, cwd=None, check=False):
         raise subprocess.CalledProcessError(return_code, cmd)
     return return_code
 
+
+# Scripts that don't depend on each other and run at the same time: script -> partner
+PARALLEL_PARTNER = {"building_color/runtime.py": "vertex/runtime.py"}
+
+
+def run_parallel(jobs):
+    """Run [(label, cmd), ...] at the same time. Each one's output is printed as one block
+    when it finishes (so the logs don't mix). Returns the return codes in the given order."""
+    def run_one(cmd):
+        step_start = time.time()
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+        return result.returncode, result.stdout, time.time() - step_start
+
+    return_codes = {}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+        futures = {executor.submit(run_one, cmd): label for label, cmd in jobs}
+        for future in as_completed(futures):
+            label = futures[future]
+            return_code, output, seconds = future.result()
+            print(f"[OUTPUT] {label} (exit code {return_code}, {seconds:.2f} sec):")
+            sys.stdout.write(output)
+            STEP_TIMES.append((label, seconds))
+            return_codes[label] = return_code
+    return [return_codes[label] for label, _ in jobs]
+
 def main():
     start = RUN_START
 
@@ -109,7 +136,8 @@ def main():
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Debug mode: skip running 8_drop_tables.py"
+        help="Debug mode: skip running 8_drop_tables.py, and run everything one by one "
+             "(no parallel scripts, no parallel street WMS requests)"
     )
 
     args = parser.parse_args()
@@ -311,6 +339,7 @@ def main():
 
     stopped_early = False
     skip_sync_parcel = False
+    ran_in_parallel = set()
     for idx, script in enumerate(scripts):
         if not RUN_ALKIS_IMPORT and script == "7_create_alkis_db.py":
             continue
@@ -333,37 +362,61 @@ def main():
         if start_script != "" and (script.startswith("dashed_detection") or script.startswith("road_classification")):
             continue
 
-        print(f"[RUN] Running {script} with id={run_id} ...")
+        if script in ran_in_parallel:
+            continue  # already ran together with its partner
+
+        # Independent partner script (vertex next to building color) runs at the same time,
+        # unless it is skipped by settings or the run stops at this script
+        partner = PARALLEL_PARTNER.get(script)
+        if partner == "vertex/runtime.py" and cfg.vertex_source != 'runtime':
+            partner = None
+        if end_script and script == end_script:
+            partner = None
+        if debug:
+            partner = None  # --debug: one script at a time
+
         try:
-            # Run script synchronously and stop if it fails
+            # Run script(s) synchronously and stop if it fails
             # subprocess.run(
             #     [python_exec, script, run_id],
             #     check=True,
             #     stdout=logfile,
             #     stderr=logfile
             # )
-            return_code = run_logged([python_exec, "-u", script, run_id], script)
-            if return_code != 0:
-                print(f"Error: {script} failed with exit code {return_code}")
-                if return_code == 1 and script == "2_rest_different_parcel.py":
-                    print("\n\nDiffering parcel detected. It will update parcel geoms automatically.")
-                    # print("\n\nProcess failed: Parcel mismatch detected.")
-                if return_code == 2 and script == "2_rest_different_parcel.py":
-                    print("\n\nParcel API unavailable. Skipping 2_rest_sync_parcel.py.")
-                    skip_sync_parcel = True
-                if return_code == 3 and script == "2_rest_different_parcel.py":
-                    print("\n\nException in 2_rest_different_parcel.py. Skipping 2_rest_sync_parcel.py.")
-                    skip_sync_parcel = True
+            if partner:
+                print(f"[RUN] Running {script} and {partner} in parallel with id={run_id} ...")
+                return_codes = run_parallel([(s, [python_exec, "-u", s, run_id]) for s in (script, partner)])
+                results = list(zip((script, partner), return_codes))
+                ran_in_parallel.add(partner)
+            else:
+                print(f"[RUN] Running {script} with id={run_id} ...")
+                cmd = [python_exec, "-u", script, run_id]
+                if debug and script == "labeling/prepare_parcel_street.py":
+                    cmd.append("--debug")  # street WMS requests one by one
+                results = [(script, run_logged(cmd, script))]
 
-                # The parcel sync scripts' errors are skipped; any other failed script
-                # stops the run, since the next scripts would build on missing data
-                if script not in ("2_rest_different_parcel.py", "2_rest_sync_parcel.py"):
-                    print(f"[FAILED] {script} failed with exit code {return_code}. Stopping run {run_id}.")
-                    # Keeps the failed service requests if the script already set FAILED
-                    common.mark_request_failed(run_id, f"{script} failed with exit code {return_code}", overwrite=False)
-                    sys.exit(return_code)
+            for script, return_code in results:
+                if return_code != 0:
+                    print(f"Error: {script} failed with exit code {return_code}")
+                    if return_code == 1 and script == "2_rest_different_parcel.py":
+                        print("\n\nDiffering parcel detected. It will update parcel geoms automatically.")
+                        # print("\n\nProcess failed: Parcel mismatch detected.")
+                    if return_code == 2 and script == "2_rest_different_parcel.py":
+                        print("\n\nParcel API unavailable. Skipping 2_rest_sync_parcel.py.")
+                        skip_sync_parcel = True
+                    if return_code == 3 and script == "2_rest_different_parcel.py":
+                        print("\n\nException in 2_rest_different_parcel.py. Skipping 2_rest_sync_parcel.py.")
+                        skip_sync_parcel = True
 
-            print(f"[OK] {script} completed successfully.\n")
+                    # The parcel sync scripts' errors are skipped; any other failed script
+                    # stops the run, since the next scripts would build on missing data
+                    if script not in ("2_rest_different_parcel.py", "2_rest_sync_parcel.py"):
+                        print(f"[FAILED] {script} failed with exit code {return_code}. Stopping run {run_id}.")
+                        # Keeps the failed service requests if the script already set FAILED
+                        common.mark_request_failed(run_id, f"{script} failed with exit code {return_code}", overwrite=False)
+                        sys.exit(return_code)
+
+                print(f"[OK] {script} completed successfully.\n")
         except subprocess.CalledProcessError as e:
             print(f"[ERROR] {script} failed with error code {e.returncode}")
             sys.exit(e.returncode)

@@ -34,6 +34,8 @@ parcel_data = []
 run_id = ""
 # Street center WMS requests that failed on every proxy
 failed_requests = []
+# --debug: no parallel prefetch; every parcel requests its street WMS points one by one
+debug_sequential = False
 
 
 # ============================================================
@@ -1299,8 +1301,9 @@ def process_parcel_range(parcel_list, counter, run_id, db_cadastral_param):
 
         plans.append((id, geom, org_geom, is_street, is_main_street, street_name, center_geoms, org_center_geoms))
 
-    # Pass 2: fetch all street WMS answers in parallel
-    if cfg.street_center_wms_available:
+    # Pass 2: fetch all street WMS answers in parallel (skipped with --debug: the
+    # parcel loop below then requests them one by one, as before)
+    if cfg.street_center_wms_available and not debug_sequential:
         prefetch_street_points(wms_points)
 
     # Pass 3: build the street lines and write the results, parcel by parcel in the original order
@@ -1478,6 +1481,9 @@ if __name__ == "__main__":
         sys.exit(1)
 
     run_id = sys.argv[1]
+    debug_sequential = "--debug" in sys.argv[2:]
+    if debug_sequential:
+        print("--debug: street WMS requests run one by one")
     cfg = load_config(run_id)
 
     db_cadastral_param = {
