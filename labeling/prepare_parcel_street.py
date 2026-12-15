@@ -15,6 +15,8 @@ from math import hypot
 import sys
 import os
 import requests
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED, as_completed
 from typing import Optional
 import networkx as nx
 
@@ -822,6 +824,7 @@ def _requests_proxy_url(proxy_line):
 # 3 m, none at 4 m), so a point in the middle of an already returned segment gets the
 # same answer without sending a request.
 street_feature_cache = {}
+street_cache_lock = threading.Lock()  # WMS responses arrive from several threads (prefetch_street_points)
 CACHE_SURE_DIST = 2.5          # cached segment this close: the service surely returns it
 CACHE_UNSURE_DIST = 4.5        # segment between the two distances may or may not be returned
 CACHE_END_MARGIN = 10.0        # near a segment end, a segment not fetched yet may join
@@ -830,7 +833,9 @@ CACHE_END_MARGIN = 10.0        # near a segment end, a segment not fetched yet m
 def get_cached_street_line(p):
     """Answer for point p from cached segments, or None when a request is needed."""
     near = []
-    for geom, name in street_feature_cache.values():
+    with street_cache_lock:
+        cached_features = list(street_feature_cache.values())
+    for geom, name in cached_features:
         dist = geom.distance(p)
         if dist <= CACHE_SURE_DIST:
             near.append((geom, name))
@@ -859,9 +864,7 @@ def get_street_line(url, proxy_line, max_retries=3, retry_delay=1):
 
     for attempt in range(max_retries):
         try:
-            print(f"Send WMS Request: {url}")
-            print(f"           proxy: {proxy_line}")
-            print(f"           attempt: {attempt + 1}/{max_retries}")
+            log(f"Send WMS Request: {url}\n           proxy: {proxy_line}\n           attempt: {attempt + 1}/{max_retries}")
             proxies = {
                 "http": proxy_url,
                 "https": proxy_url,
@@ -888,27 +891,91 @@ def get_street_line(url, proxy_line, max_retries=3, retry_delay=1):
                 if geom_json["type"] in ('MultiLineString', 'LineString'):
                     props = feature.get("properties") or {}
                     if props.get("objectid") is not None:
-                        street_feature_cache[props["objectid"]] = (geom, props.get("name"))
+                        with street_cache_lock:
+                            street_feature_cache[props["objectid"]] = (geom, props.get("name"))
 
             feature_count = len(data["features"])
             street_name = Counter(street_name_list).most_common(1)[0][0] if len(street_name_list) > 0 else ""
-            print(f"Response feature count: {feature_count}, street_name: {street_name}")
+            log(f"Response feature count: {feature_count}, street_name: {street_name}")
 
             return MultiLineString(lines), street_name
         except Exception as e:
-            print(f"WMS request attempt {attempt + 1} failed: {e}")
+            log(f"WMS request attempt {attempt + 1} failed: {e}")
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
             else:
                 raise
+
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    """print() that keeps lines from parallel request threads from mixing."""
+    with _log_lock:
+        print(msg)
+
+
+def street_wms_url(p):
+    bbox_size = 128.7841796875
+    return f"{cfg.street_center_wms_url}{p.x - bbox_size},{p.y - bbox_size},{p.x + bbox_size},{p.y + bbox_size}"
+
+
+def request_street_point(p, proxy_list):
+    """Request the street segments at p, trying the proxies in order.
+    Returns (MultiLineString, street_name), or None when every proxy failed."""
+    wms_url = street_wms_url(p)
+    for proxy_idx, proxy_line in enumerate(proxy_list):
+        try:
+            result = get_street_line(wms_url, proxy_line, max_retries=3, retry_delay=1)
+            log(f"Successfully got response from proxy {proxy_idx + 1}")
+            return result
+        except Exception as e:
+            log(f"Proxy {proxy_idx + 1} failed: {e}")
+            if proxy_idx == len(proxy_list) - 1:
+                log(f"All {len(proxy_list)} proxies failed for point ({p.x}, {p.y})")
+                failed_requests.append(common.request_error(e, wms_url))
+    return None
+
+
+# WMS answers fetched ahead of the parcel loop: (x, y) -> (MultiLineString, street_name),
+# or None when every proxy failed (already recorded in failed_requests).
+prefetched_street_lines = {}
+STREET_WMS_WORKERS = 6  # parallel street WMS requests
+
+
+def prefetch_street_points(points):
+    """Fetch the street WMS answers for all points, STREET_WMS_WORKERS requests at a time.
+    Before each request the segment cache is checked with the responses received so far,
+    so points an earlier response already answers are still skipped."""
+    proxy_list = common.load_proxies()
+    start = time.time()
+    n_requests = 0
+    in_flight = {}  # future -> point key
+    with ThreadPoolExecutor(max_workers=STREET_WMS_WORKERS) as executor:
+        for p in points:
+            key = (p.x, p.y)
+            if key in prefetched_street_lines or key in in_flight.values():
+                continue
+            # wait for a free slot; responses that arrive meanwhile fill the segment cache
+            while len(in_flight) >= STREET_WMS_WORKERS:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    prefetched_street_lines[in_flight.pop(future)] = future.result()
+            if get_cached_street_line(p) is not None:
+                continue  # answered from the cache in the parcel loop
+            in_flight[executor.submit(request_street_point, p, proxy_list)] = key
+            n_requests += 1
+        for future in as_completed(list(in_flight)):
+            prefetched_street_lines[in_flight.pop(future)] = future.result()
+    print(f"Prefetched street WMS: {n_requests} requests for {len(points)} points "
+          f"({STREET_WMS_WORKERS} parallel), Elapsed: {time.time() - start:.2f} sec")
+
 
 # Send wms request to get street center name list (one polygon can takes multiple street names)
 def get_street_center_from_wms(id, geom, mul: MultiLineString, line_threshold: float) -> Optional[MultiLineString]:
     print(f"================================{id}")
     pts = points_every_threshold(mul, line_threshold)
 
-    bbox_size = 128.7841796875
-    url_header = cfg.street_center_wms_url
     proxy_list = common.load_proxies()
 
     street_center_list = []
@@ -916,29 +983,23 @@ def get_street_center_from_wms(id, geom, mul: MultiLineString, line_threshold: f
 
     for idx, p in enumerate(pts):
         print(f"POINT ({p.x}  {p.y})")
-        minx = p.x - bbox_size
-        miny = p.y - bbox_size
-        maxx = p.x + bbox_size
-        maxy = p.y + bbox_size
-
-        wms_url = f"{url_header}{minx},{miny},{maxx},{maxy}"
 
         geom_mul, street_name = None, None
-        cached = get_cached_street_line(p)
-        if cached is not None:
-            geom_mul, street_name = cached
-            print(f"Reused cached street segments, street_name: {street_name}")
+        key = (p.x, p.y)
+        if key in prefetched_street_lines:
+            result = prefetched_street_lines[key]
+            if result is not None:
+                geom_mul, street_name = result
+                print(f"Prefetched street segments, street_name: {street_name}")
         else:
-            for proxy_idx, proxy_line in enumerate(proxy_list):
-                try:
-                    geom_mul, street_name = get_street_line(wms_url, proxy_line, max_retries=3, retry_delay=1)
-                    print(f"Successfully got response from proxy {proxy_idx + 1}")
-                    break
-                except Exception as e:
-                    print(f"Proxy {proxy_idx + 1} failed: {e}")
-                    if proxy_idx == len(proxy_list) - 1:
-                        print(f"All {len(proxy_list)} proxies failed for point {idx}")
-                        failed_requests.append(common.request_error(e, wms_url))
+            cached = get_cached_street_line(p)
+            if cached is not None:
+                geom_mul, street_name = cached
+                print(f"Reused cached street segments, street_name: {street_name}")
+            else:
+                result = request_street_point(p, proxy_list)
+                if result is not None:
+                    geom_mul, street_name = result
 
         if geom_mul is not None and not geom_mul.is_empty:
             street_center_list.append(geom_mul)
@@ -1160,6 +1221,9 @@ def connect_lines_inside_polygon(multiline, polygon):
 def process_parcel_range(parcel_list, counter, run_id, db_cadastral_param):
     conn = db_crud.create_connection(db_cadastral_param)
 
+    # Pass 1: street checks (database reads only) and the WMS points each street parcel needs
+    plans = []
+    wms_points = []
     for parcel_data in parcel_list:
         id, geometry, org_geometry = parcel_data
         #############testing#############
@@ -1230,58 +1294,70 @@ def process_parcel_range(parcel_list, counter, run_id, db_cadastral_param):
                 # Step 3: Get center line
                 center_geoms = extract_main_center_line(geom)
                 org_center_geoms = extract_main_center_line(org_geom)
-                db_street_name = street_name
-                if center_geoms is not None:
-                    if cfg.street_center_wms_available:
-                        # set street name if wms value is valid
-                        street_dict = get_street_center_from_wms(id, geom, org_center_geoms, cfg.street_center_wms_point_distance)
-                        if len(street_dict) > 0:
-                            # insert street name/geo info
-                            for wms_street_name, street_center_geom in street_dict.items():
-                                # if wms found a single street segment but couldn't resolve its name,
-                                # fall back to the street_name looked up from the DB in Step 2
-                                if len(street_dict) == 1 and not wms_street_name:
-                                    street_name = db_street_name
+                if center_geoms is not None and cfg.street_center_wms_available:
+                    wms_points.extend(points_every_threshold(org_center_geoms, cfg.street_center_wms_point_distance))
+
+        plans.append((id, geom, org_geom, is_street, is_main_street, street_name, center_geoms, org_center_geoms))
+
+    # Pass 2: fetch all street WMS answers in parallel
+    if cfg.street_center_wms_available:
+        prefetch_street_points(wms_points)
+
+    # Pass 3: build the street lines and write the results, parcel by parcel in the original order
+    for id, geom, org_geom, is_street, is_main_street, street_name, center_geoms, org_center_geoms in plans:
+        if is_street:
+            db_street_name = street_name
+            if center_geoms is not None:
+                if cfg.street_center_wms_available:
+                    # set street name if wms value is valid
+                    street_dict = get_street_center_from_wms(id, geom, org_center_geoms, cfg.street_center_wms_point_distance)
+                    if len(street_dict) > 0:
+                        # insert street name/geo info
+                        for wms_street_name, street_center_geom in street_dict.items():
+                            # if wms found a single street segment but couldn't resolve its name,
+                            # fall back to the street_name looked up from the DB in Step 2
+                            if len(street_dict) == 1 and not wms_street_name:
+                                street_name = db_street_name
+                            else:
+                                street_name = wms_street_name
+
+                            # merge street_center to street_center_wms if there are only one street name
+                            # because sometimes, street_center_wms doesn't contain all center line
+                            if len(street_dict) == 1 and center_geoms.length - street_center_geom.length > 150:
+                                street_center_geom, _ = merge_without_near_duplicates(center_geoms, street_center_geom)
+                                # get longest line index
+                                longest_idx, _ = max(
+                                    enumerate(street_center_geom.geoms),
+                                    key=lambda item: item[1].length
+                                )
+                                street_center_geom, _ = remove_nearby_duplicate_line_parts(street_center_geom, longest_idx, 10)
+
+                            # bridge disconnected parts with connectors that
+                            # stay inside the parcel, so the center line is
+                            # simpler and more stable
+                            street_center_geom = connect_lines_inside_polygon(street_center_geom, geom)
+
+                            if not street_center_geom.is_empty:
+                                if street_name != "":
+                                    insert_street_query = f"""
+                                        INSERT INTO by_bbox_parcel_street_{run_id}
+                                        (parcel_id, street_name, street_center_wms, street_name_source)
+                                        VALUES
+                                        (%s, %s, ST_GeomFromText(%s, 25832), 'wms')
+                                    """
+                                    db_crud.run_query(conn, insert_street_query, (id, street_name, street_center_geom.wkt))
                                 else:
-                                    street_name = wms_street_name
+                                    center_geoms = street_center_geom
 
-                                # merge street_center to street_center_wms if there are only one street name
-                                # because sometimes, street_center_wms doesn't contain all center line
-                                if len(street_dict) == 1 and center_geoms.length - street_center_geom.length > 150:
-                                    street_center_geom, _ = merge_without_near_duplicates(center_geoms, street_center_geom)
-                                    # get longest line index
-                                    longest_idx, _ = max(
-                                        enumerate(street_center_geom.geoms),
-                                        key=lambda item: item[1].length
-                                    )
-                                    street_center_geom, _ = remove_nearby_duplicate_line_parts(street_center_geom, longest_idx, 10)
-
-                                # bridge disconnected parts with connectors that
-                                # stay inside the parcel, so the center line is
-                                # simpler and more stable
-                                street_center_geom = connect_lines_inside_polygon(street_center_geom, geom)
-
-                                if not street_center_geom.is_empty:
-                                    if street_name != "":
-                                        insert_street_query = f"""
-                                            INSERT INTO by_bbox_parcel_street_{run_id}
-                                            (parcel_id, street_name, street_center_wms, street_name_source)
-                                            VALUES
-                                            (%s, %s, ST_GeomFromText(%s, 25832), 'wms')
-                                        """
-                                        db_crud.run_query(conn, insert_street_query, (id, street_name, street_center_geom.wkt))
-                                    else:
-                                        center_geoms = street_center_geom
-
-                    elif street_name is not None:
-                        insert_street_query = f"""
-                            INSERT INTO by_bbox_parcel_street_{run_id}
-                            (parcel_id, street_name, street_center_wms, street_name_source)
-                            VALUES
-                            (%s, %s, ST_GeomFromText(%s, 25832), 'manual')
-                        """
-                        db_crud.run_query(conn, insert_street_query, (id, street_name, center_geoms.wkt))
-                        print(f"{id} center geom is set by manually")
+                elif street_name is not None:
+                    insert_street_query = f"""
+                        INSERT INTO by_bbox_parcel_street_{run_id}
+                        (parcel_id, street_name, street_center_wms, street_name_source)
+                        VALUES
+                        (%s, %s, ST_GeomFromText(%s, 25832), 'manual')
+                    """
+                    db_crud.run_query(conn, insert_street_query, (id, street_name, center_geoms.wkt))
+                    print(f"{id} center geom is set by manually")
 
         center_wkt = center_geoms.wkt if center_geoms is not None else None
         org_center_wkt = org_center_geoms.wkt if org_center_geoms is not None else None
