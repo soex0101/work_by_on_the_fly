@@ -68,8 +68,9 @@ def is_float_same(a, b, precision="0.01"):
     if a is None or b is None:
         return False
     try:
-        q = Decimal(precision)
-        return Decimal(str(a)).quantize(q) == Decimal(str(b)).quantize(q)
+        # Within tolerance, not "equal after rounding": rounding splits values that
+        # straddle a rounding edge (5312871.95 vs 5312871.949999 -> .0 vs .9)
+        return abs(Decimal(str(a)) - Decimal(str(b))) <= Decimal(precision)
     except (ArithmeticError, ValueError, TypeError):
         return False
 
@@ -86,7 +87,8 @@ def is_bbox_same(bbox_list, bbox_box2d_text):
 
 
 def build_url(boundary_id, name, api_url):
-    safe_name = name.replace("/", "-")
+    # "1021/2" is sent as "1021 2": the API no longer finds names written "1021-2"
+    safe_name = name.replace("/", " ")
     left = quote(boundary_id, safe="")
     right = quote(safe_name, safe="-")
     return f"{api_url}/{left}%20{right}?&srid=25832"
@@ -178,16 +180,26 @@ def insert_temp(conn, temp_table, run_id, rw, hw, parcel_id):
         )
 
 
+def api_point(ele):
+    """The candidate's representative point (x, y). The API now returns it as
+    "coord": [x, y]; older responses had separate "rw"/"hw" fields."""
+    coord = ele.get("coord")
+    if isinstance(coord, (list, tuple)) and len(coord) == 2:
+        return coord[0], coord[1]
+    return ele.get("rw"), ele.get("hw")
+
+
 def candidate_matches(ele, row):
     """True if a returned candidate is the exact same parcel as our row."""
     (parcel_id, exp_gml_id, exp_boundary_id, exp_name,
      _exp_numerator, exp_bbox, exp_rw, exp_hw) = row
+    rw, hw = api_point(ele)
     same = (
         ele.get("gmkgnr") == exp_boundary_id
         and ele.get("flstnr") == exp_name
         and ele.get("gmlid") == exp_gml_id
-        and is_float_same(ele.get("rw"), exp_rw, "0.1")
-        and is_float_same(ele.get("hw"), exp_hw, "0.1")
+        and is_float_same(rw, exp_rw, "0.1")
+        and is_float_same(hw, exp_hw, "0.1")
     )
     try:
         return same and is_bbox_same(ele.get("bbox"), exp_bbox)
@@ -269,7 +281,8 @@ def process_parcel(conn, session, row, proxies, proxy_start_index, cookie,
             insert_temp(conn, temp_table, run_id, exp_rw, exp_hw, parcel_id)
 
             for ele in same_name:
-                insert_temp(conn, temp_table, run_id, ele.get("rw"), ele.get("hw"), parcel_id)
+                rw, hw = api_point(ele)
+                insert_temp(conn, temp_table, run_id, rw, hw, parcel_id)
 
             return cookie, proxy_index, 0, 1
 

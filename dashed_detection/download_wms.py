@@ -18,6 +18,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from read_settings import load_config
 from common import load_proxies, request_error, exit_if_failed_requests
+import atlas_cookie_cache
 
 
 def access_shadow_root(driver, host_element):
@@ -448,16 +449,22 @@ if __name__ == "__main__":
                 try:
                     print(f"Attempt {attempt}/3")
 
-                    cookie_hdr = atlas_login_and_get_cookie_header(
-                        username=username,
-                        password=password,
-                        test_wms_url=TEST_WMS_URL,
-                        firefox_binary_path=firefox_path,
-                        gecko_path=gecko_path,
-                        proxy_url=proxy_url,
-                        headless=True,
-                    )
-                    print("Captured cookie: ", cookie_hdr)
+                    cached = atlas_cookie_cache.load(proxy_line)
+                    if cached:
+                        cookie_hdr = cached[0]
+                        print("Reusing cached cookie: ", cookie_hdr)
+                    else:
+                        cookie_hdr = atlas_login_and_get_cookie_header(
+                            username=username,
+                            password=password,
+                            test_wms_url=TEST_WMS_URL,
+                            firefox_binary_path=firefox_path,
+                            gecko_path=gecko_path,
+                            proxy_url=proxy_url,
+                            headless=True,
+                        )
+                        atlas_cookie_cache.save(proxy_line, cookie_hdr, time.time())
+                        print("Captured cookie: ", cookie_hdr)
 
                     out_file = download_wms_png(
                         wms_url=WMS_URL,
@@ -473,6 +480,7 @@ if __name__ == "__main__":
                 except Exception as e:
                     last_error = e
                     print(f"Attempt {attempt} failed: {e}")
+                    atlas_cookie_cache.drop(proxy_line)
                     if attempt < 3:
                         time.sleep(1)
 

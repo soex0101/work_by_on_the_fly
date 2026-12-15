@@ -6,6 +6,7 @@ download
 logs
 settings_backup
 draw_plot.py
+atlas_cookie_cache.json
 __pycache__/
 building_color/__pycache__/
 dashed_detection/__pycache__/

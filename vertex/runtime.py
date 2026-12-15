@@ -13,6 +13,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from read_settings import load_config
 import common
+import atlas_cookie_cache
 from utils import divide_bound, divide_bound_x, get_header_proxy
 import epsg_transformer
 from by_get_cookie import get_cookie
@@ -95,10 +96,16 @@ class Scraper:
     def ensure_cookie(self):
         if self.cookie and (time.time() - self.cookie_created_at) < COOKIE_TTL:
             return self.cookie
+        cached = atlas_cookie_cache.load(self.proxy_list[self.idx])
+        if cached:
+            self.cookie, self.cookie_created_at = cached
+            print(f"========[COOKIE] Reusing cached cookie for proxy index {self.idx}")
+            return self.cookie
         proxy = self.current_proxy()
         print(f"========[COOKIE] Creating new cookie for proxy index {self.idx} - {proxy}")
         self.cookie = get_cookie_with_timeout(proxy)
         self.cookie_created_at = time.time()
+        atlas_cookie_cache.save(self.proxy_list[self.idx], self.cookie, self.cookie_created_at)
         print(f"========[COOKIE] Success: {self.cookie}")
         return self.cookie
 
@@ -118,6 +125,7 @@ class Scraper:
                 retries += 1
                 last_error = e
                 print(f"request failed. switch to next proxy and create a new cookie: {e}")
+                atlas_cookie_cache.drop(self.proxy_list[self.idx])
                 self.switch_proxy()
                 continue
         self.failed_requests.append(common.request_error(last_error, uri))

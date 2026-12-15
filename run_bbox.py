@@ -14,8 +14,57 @@ import time
 
 RUN_ALKIS_IMPORT = True
 
+
+class Tee:
+    """Write to several streams at once (console + bbox_<id>.log)."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for stream in self.streams:
+            stream.write(s)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+# (step, seconds) of every step, printed as a summary at the end of the run (also when it fails)
+STEP_TIMES = []
+RUN_START = time.time()
+
+
+def print_step_times():
+    if not STEP_TIMES:
+        return
+    print("\n[TIMES] Elapsed time per step:")
+    for label, seconds in STEP_TIMES:
+        print(f"  {label:<45} {seconds:9.2f} sec")
+    print(f"  {'total':<45} {time.time() - RUN_START:9.2f} sec")
+
+
+def run_logged(cmd, label, cwd=None, check=False):
+    """Run cmd and pass its stdout+stderr line by line through sys.stdout (console + log)."""
+    step_start = time.time()
+    process = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # Merge stderr into stdout
+        text=True,                 # Return strings instead of bytes
+        errors="replace",          # Don't crash on non-UTF-8 output (e.g. from the alkis import)
+    )
+    for line in process.stdout:
+        sys.stdout.write(line)
+    return_code = process.wait()
+    STEP_TIMES.append((label, time.time() - step_start))
+    if check and return_code != 0:
+        raise subprocess.CalledProcessError(return_code, cmd)
+    return return_code
+
 def main():
-    start = time.time()
+    start = RUN_START
 
     cfg = load_config()
 
@@ -144,6 +193,10 @@ def main():
         print(f"[WARN] Could not write requests.log: {e}")
 
     log_path = os.path.join(cfg.log_path, f"bbox_{run_id}.log")
+    # From here on, everything printed (also by the child scripts and tracebacks) goes to console and log
+    logfile = open(log_path, "a")
+    sys.stdout = Tee(sys.__stdout__, logfile)
+    sys.stderr = Tee(sys.__stderr__, logfile)
 
     # Python executable to use for subprocesses. Set environment variable VENV_PYTHON
     # to the full path of the venv python (e.g. C:\\path\\to\\venv\\Scripts\\python.exe)
@@ -161,7 +214,7 @@ def main():
     # A failure here must not stop the run.
     cleanup_script = "0_cleanup_old_runs.py"
     print(f"[RUN] Running {cleanup_script} ...")
-    if subprocess.run([python_exec, cleanup_script]).returncode != 0:
+    if run_logged([python_exec, cleanup_script], cleanup_script) != 0:
         print(f"[WARN] {cleanup_script} failed, continuing without cleanup.\n")
     else:
         print(f"[OK] {cleanup_script} completed successfully.\n")
@@ -174,6 +227,7 @@ def main():
     if cfg.fail_script:
         print(bbox.bounds)
         print("[RUN] Running building difference checking ...")
+        check_start = time.time()
         # Get total building area
         connection_address = db_crud.create_connection({
             "dbname": cfg.dbname_address,
@@ -211,6 +265,7 @@ def main():
             is_building_difference = True
         else:
             print("Acceptable difference on building data")
+        STEP_TIMES.append(("building difference check", time.time() - check_start))
 
     # --- Step 3: Run another Python script with id parameter ---
     scripts = [
@@ -287,19 +342,7 @@ def main():
             #     stdout=logfile,
             #     stderr=logfile
             # )
-            process = subprocess.Popen(
-                [python_exec, "-u", script, run_id],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, # Merge stderr into stdout
-                text=True                 # Return strings instead of bytes
-            )
-            with open(log_path, "a") as logfile:
-                # Read output line by line as it happens
-                for line in process.stdout:
-                    sys.stdout.write(line) # Print to console
-                    logfile.write(line)    # Save to file
-            
-            return_code = process.wait()
+            return_code = run_logged([python_exec, "-u", script, run_id], script)
             if return_code != 0:
                 print(f"Error: {script} failed with exit code {return_code}")
                 if return_code == 1 and script == "2_rest_different_parcel.py":
@@ -338,12 +381,12 @@ def main():
             os.path.join(cfg.lst_path, f"by_{run_id}.lst")
         ]
 
-        subprocess.run(cmd, cwd=os.path.dirname(cfg.sh_path), check=True)
+        run_logged(cmd, "alkis import (" + os.path.basename(cfg.sh_path) + ")", cwd=os.path.dirname(cfg.sh_path), check=True)
 
         # --- Step 5: Copy alkis-import-generated tables into by_alkis_{run_id}, then clean up by_cadastral ---
         copy_script = "9_copy_alkis_tables.py"
         print(f"[RUN] Running {copy_script} with id={run_id} ...")
-        subprocess.run([python_exec, copy_script, run_id], check=True)
+        run_logged([python_exec, "-u", copy_script, run_id], copy_script, check=True)
         print(f"[OK] {copy_script} completed successfully.\n")
 
         if debug:
@@ -351,10 +394,8 @@ def main():
         else:
             drop_script = "8_drop_tables.py"
             print(f"[RUN] Running {drop_script} with id={run_id} ...")
-            subprocess.run([python_exec, drop_script, run_id], check=True)
+            run_logged([python_exec, "-u", drop_script, run_id], drop_script, check=True)
             print(f"[OK] {drop_script} completed successfully.\n")
-
-    logfile.close()
 
     now = time.time()
     if is_building_difference:
@@ -362,4 +403,8 @@ def main():
     print(f"\n\n[DONE] All scripts finished successfully! ({now - start:.2f} sec)")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # Runs on success and on every failure (sys.exit, uncaught error, Ctrl+C)
+        print_step_times()
