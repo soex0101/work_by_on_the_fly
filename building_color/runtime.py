@@ -11,7 +11,7 @@ import psycopg2
 from shapely import wkb
 from shapely.geometry import box, mapping
 from rasterio.features import geometry_mask
-from collections import Counter
+from affine import Affine
 from scipy.ndimage import binary_erosion
 import argparse
 
@@ -144,12 +144,18 @@ def download_tiles(extent_bbox, scale, file_folder):
 # Building color detection (same logic as 2_detect_building_color.py, single process)
 # ----------------------------------------------------------------------------
 def classify_color(pixels):
-    filtered_pixels = [tuple(pixel) for pixel in pixels if not np.array_equal(pixel, (0, 0, 0))]
-    if not filtered_pixels:
+    filtered_pixels = pixels[np.any(pixels != 0, axis=1)]
+    if len(filtered_pixels) == 0:
         return "0,0,0", False
 
-    color_counts = Counter(filtered_pixels)
-    most_common_color = color_counts.most_common(1)[0][0]
+    # Most frequent color; on a tie the color seen first wins (as Counter.most_common did).
+    # Each RGB pixel is packed into one integer, so np.unique works on a flat array (fast).
+    rgb = filtered_pixels.astype(np.int64)
+    keys = (rgb[:, 0] << 32) | (rgb[:, 1] << 16) | rgb[:, 2]  # 16 bits per channel: safe for 8- and 16-bit tiles
+    _, first_index, counts = np.unique(keys, return_index=True, return_counts=True)
+    best = np.flatnonzero(counts == counts.max())
+    best = best[np.argmin(first_index[best])]
+    most_common_color = tuple(int(v) for v in filtered_pixels[first_index[best]])
     known = any(np.allclose(most_common_color, known_rgb, atol=10) for known_rgb in KNOWN_COLORS)
     return ",".join(map(str, most_common_color)), known
 
@@ -186,9 +192,19 @@ def process_tile(conn, table, bbox, file_folder):
             tile_geom = box(*bbox)
 
             for bid, geom, old_area in buildings:
-                # Create a full mask for the polygon
-                mask = geometry_mask([mapping(geom)], transform=src.transform,
-                                     invert=True, out_shape=(src.height, src.width))
+                # Mask only the pixel window around the building (padded by 2 px, clipped to
+                # the tile) instead of the whole tile: same pixels and erosion result, much faster
+                minx, miny, maxx, maxy = geom.bounds
+                row_top, col_left = src.index(minx, maxy)
+                row_bottom, col_right = src.index(maxx, miny)
+                r0, c0 = max(row_top - 2, 0), max(col_left - 2, 0)
+                r1, c1 = min(row_bottom + 3, src.height), min(col_right + 3, src.width)
+                if r0 >= r1 or c0 >= c1:
+                    continue
+                window_transform = src.transform * Affine.translation(c0, r0)
+
+                mask = geometry_mask([mapping(geom)], transform=window_transform,
+                                     invert=True, out_shape=(r1 - r0, c1 - c0))
                 if not np.any(mask):
                     continue
 
@@ -197,7 +213,7 @@ def process_tile(conn, table, bbox, file_folder):
                 if not np.any(eroded_mask):
                     continue
 
-                pixels = img[eroded_mask]
+                pixels = img[r0:r1, c0:c1][eroded_mask]
                 if pixels.size == 0:
                     continue
 
