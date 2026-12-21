@@ -16,24 +16,43 @@ import common
 import atlas_cookie_cache
 from utils import divide_bound, divide_bound_x, get_header_proxy
 import epsg_transformer
-from by_get_cookie import get_cookie
+from dashed_detection.download_wms import atlas_login_and_get_cookie_header
 from circle import CircleDetector
 from labeling import db_crud
 
 COOKIE_TTL = 900  # 15 minutes
-COOKIE_TIMEOUT = 180  # get_cookie() can hang forever inside selenium/geckodriver
+COOKIE_TIMEOUT = 180  # the login can hang forever inside selenium/geckodriver
+
+# Small request on the same WMS map the browser loads after login, so the
+# Cookie header of an authenticated WMS request can be captured.
+COOKIE_TEST_WMS_URL = (
+    'https://services.atlas.bayern.de/proxy/wms/map/a29d0fce-6901-43c0-90ed-ac73b7780479?REQUEST=GetMap&SERVICE=WMS'
+    '&VERSION=1.1.1&FORMAT=image/png&STYLES=&TRANSPARENT=true&LAYERS=by_alkis_flurkarte_umr_gelb&SRS=EPSG:3857'
+    '&WIDTH=256&HEIGHT=256&BBOX=1301260.181731689,6275535.267482367,1301833.4594438279,6275785.777899287'
+)
 
 
-def _cookie_worker(proxy, conn):
+def _cookie_worker(proxy_line, conn):
     # Own process group, so a timeout also kills the geckodriver/firefox it starts
     if hasattr(os, "setsid"):
         os.setsid()
-    conn.send(get_cookie(proxy))
+    # Same login as dashed_detection/download_wms.py: log in, load one WMS request,
+    # capture its Cookie header (no fixed waits)
+    cfg = load_config()
+    conn.send(atlas_login_and_get_cookie_header(
+        username=cfg.atlas_username,
+        password=cfg.atlas_password,
+        test_wms_url=COOKIE_TEST_WMS_URL,
+        firefox_binary_path=cfg.firefox_path,
+        gecko_path=cfg.gecko_path,
+        proxy_url=common.requests_proxy_url(proxy_line),
+        headless=True,
+    ))
 
 
-def get_cookie_with_timeout(proxy, timeout=COOKIE_TIMEOUT):
+def get_cookie_with_timeout(proxy_line, timeout=COOKIE_TIMEOUT):
     recv_conn, send_conn = multiprocessing.Pipe(duplex=False)
-    p = multiprocessing.Process(target=_cookie_worker, args=(proxy, send_conn))
+    p = multiprocessing.Process(target=_cookie_worker, args=(proxy_line, send_conn))
     p.start()
     send_conn.close()
     try:
@@ -103,7 +122,7 @@ class Scraper:
             return self.cookie
         proxy = self.current_proxy()
         print(f"========[COOKIE] Creating new cookie for proxy index {self.idx} - {proxy}")
-        self.cookie = get_cookie_with_timeout(proxy)
+        self.cookie = get_cookie_with_timeout(self.proxy_list[self.idx])
         self.cookie_created_at = time.time()
         atlas_cookie_cache.save(self.proxy_list[self.idx], self.cookie, self.cookie_created_at)
         print(f"========[COOKIE] Success: {self.cookie}")
