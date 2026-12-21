@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 from shapely import wkb
 from lxml import etree as ET
 import util
@@ -235,6 +236,12 @@ parcel_polygon_map = {
     }
 }
 
+# nutzart lookup ignores case, spaces and symbols
+def normalize_nutzart(value):
+    return re.sub(r"[\W_]+", "", (value or "").lower())
+
+parcel_polygon_map_lower = {normalize_nutzart(k): v for k, v in parcel_polygon_map.items()}
+
 ns_gml = "http://www.opengis.net/gml/3.2"
 ns_adv = "http://www.adv-online.de/namespaces/adv/gid/6.0"
 ns_xlink = "http://www.w3.org/1999/xlink"
@@ -388,7 +395,11 @@ def generate_nas_xml():
     for row in data:
         id, gml_id, nutzart, bez, geom_wb = row
         
-        layer_info = parcel_polygon_map[nutzart]
+        # layer_info = parcel_polygon_map[nutzart]
+        layer_info = parcel_polygon_map_lower.get(normalize_nutzart(nutzart))
+        if layer_info is None:
+            print(f"[WARN] Unknown nutzart {nutzart!r} (id={id}), using 'Unland, Vegetationslose Fläche'")
+            layer_info = parcel_polygon_map["Unland, Vegetationslose Fläche"]
         if gml_id is not None:
             gml_id = util.convert_alkis_gml_id(gml_id)
         else:
